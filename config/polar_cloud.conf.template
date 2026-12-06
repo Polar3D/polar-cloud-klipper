@@ -42,6 +42,9 @@ manufacturer = kl
 max_image_size = 150000
 # Set to false if you don't have a webcam configured
 webcam_enabled = true
+# Optional: override the same-LAN MJPEG live stream URL reported to Polar Cloud
+# (auto-detected from Moonraker / webcam endpoints when unset)
+# camera_stream_url =
 
 # Webcam transformation settings
 # These are automatically detected from Mainsail, Fluidd, or other frontends
