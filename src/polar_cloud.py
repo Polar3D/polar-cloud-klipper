@@ -25,6 +25,7 @@ import io
 import socket
 import signal
 import threading
+from urllib.parse import urlsplit, urlunsplit
 
 # Try to import cryptography (preferred), fall back to rsa (pure Python)
 try:
@@ -98,6 +99,74 @@ MJPG_STREAMER = '/usr/bin/mjpg_streamer'
 MJPG_MEMFD_PLUGIN = '/usr/lib/mjpg-streamer/input_memfd.so'
 MJPG_WWW = '/usr/share/mjpg-streamer/www'
 MJPG_PORT = 8080
+
+# Moonraker webcam service names that do not serve HTTP MJPEG.
+_NON_MJPEG_SERVICES = ('webrtc', 'hls', 'rtsp', 'janus', 'go2rtc', 'mediamtx')
+
+
+def _is_routable_lan_ip(ip):
+    """Return True if ip looks like a usable non-loopback address for camUrl."""
+    if not ip:
+        return False
+    ip = ip.strip()
+    return bool(ip) and not ip.startswith('127.') and ip != '0.0.0.0'
+
+
+def normalize_stream_url(raw_url, local_ip):
+    """Convert a Moonraker/config webcam URL into a LAN-reachable HTTP(S) URL.
+
+    Relative paths (e.g. ``/webcam/?action=stream``) and loopback hosts
+    (``localhost``, ``127.0.0.1``, ``::1``, ``0.0.0.0``) are rewritten to use
+    ``local_ip``. Non-HTTP(S) URLs (such as ``rtsp://`` or ``ws://``) return
+    ``None``.
+    """
+    if not raw_url or not _is_routable_lan_ip(local_ip):
+        return None
+    raw = raw_url.strip()
+    if not raw:
+        return None
+
+    local_ip = local_ip.strip()
+    if raw.startswith('//'):
+        raw = 'http:' + raw
+
+    parsed = urlsplit(raw)
+    if not parsed.scheme:
+        path = raw if raw.startswith('/') else '/' + raw
+        return f"http://{local_ip}{path}"
+
+    scheme = parsed.scheme.lower()
+    if scheme not in ('http', 'https'):
+        return None
+
+    host = parsed.hostname
+    if not host:
+        return None
+
+    if host.lower() in ('localhost', '127.0.0.1', '::1', '0.0.0.0'):
+        netloc = f"{local_ip}:{parsed.port}" if parsed.port else local_ip
+        return urlunsplit((scheme, netloc, parsed.path, parsed.query, ''))
+
+    return urlunsplit((scheme, parsed.netloc, parsed.path, parsed.query, ''))
+
+
+def _extract_mjpeg_stream_url(webcam):
+    """Return raw MJPEG stream URL from a Moonraker/frontend webcam dict, or None."""
+    if not isinstance(webcam, dict):
+        return None
+    if webcam.get('enabled') is False:
+        return None
+    service = str(webcam.get('service') or webcam.get('type') or '').strip().lower()
+    if any(service.startswith(prefix) for prefix in _NON_MJPEG_SERVICES):
+        return None
+    stream_url = str(
+        webcam.get('stream_url') or webcam.get('urlStream') or ''
+    ).strip()
+    if not stream_url:
+        return None
+    if 'webrtc' in stream_url.lower():
+        return None
+    return stream_url
 
 # printer_type values that mean "not chosen yet" (the config template default),
 # which auto-detection is allowed to replace.
@@ -2270,6 +2339,107 @@ class PolarCloudService:
             'rotation': 0
         }
 
+    def _probe_mjpeg_stream(self, url):
+        """Return True if url responds with HTTP 200 and an MJPEG/JPEG Content-Type."""
+        try:
+            with requests.get(url, stream=True, timeout=(1.5, 2.0)) as response:
+                if response.status_code != 200:
+                    return False
+                content_type = response.headers.get('Content-Type', '').lower()
+                return (
+                    'multipart/x-mixed-replace' in content_type
+                    or 'image/jpeg' in content_type
+                )
+        except requests.RequestException:
+            return False
+
+    def _moonraker_stream_candidates(self, local_ip):
+        """Discover candidate LAN MJPEG URLs from Moonraker's webcam config."""
+        raw_urls = []
+        listed = False
+        try:
+            response = requests.get(
+                f"{self.moonraker_url}/server/webcams/list", timeout=2
+            )
+            if response.status_code == 200:
+                listed = True
+                webcams = response.json().get('result', {}).get('webcams', [])
+                if isinstance(webcams, list):
+                    for cam in webcams:
+                        raw = _extract_mjpeg_stream_url(cam)
+                        if raw:
+                            raw_urls.append(raw)
+        except Exception as e:
+            logger.debug(f"Could not query /server/webcams/list: {e}")
+
+        if not listed:
+            # Older Moonraker without /server/webcams/list: check Mainsail/Fluidd DB.
+            try:
+                response = requests.get(
+                    f"{self.moonraker_url}/server/database/item?namespace=webcams",
+                    timeout=2,
+                )
+                if response.status_code == 200:
+                    value = response.json().get('result', {}).get('value', {})
+                    if isinstance(value, dict):
+                        for cam in value.values():
+                            raw = _extract_mjpeg_stream_url(cam)
+                            if raw:
+                                raw_urls.append(raw)
+            except Exception as e:
+                logger.debug(f"Could not query Moonraker webcams namespace: {e}")
+
+            try:
+                response = requests.get(
+                    f"{self.moonraker_url}/server/database/item?namespace=fluidd&key=cameras",
+                    timeout=2,
+                )
+                if response.status_code == 200:
+                    cameras = response.json().get('result', {}).get('value', [])
+                    if isinstance(cameras, list):
+                        for cam in cameras:
+                            raw = _extract_mjpeg_stream_url(cam)
+                            if raw:
+                                raw_urls.append(raw)
+            except Exception as e:
+                logger.debug(f"Could not query Fluidd cameras namespace: {e}")
+
+        candidates = []
+        for raw in raw_urls:
+            normalized = normalize_stream_url(raw, local_ip)
+            if normalized and normalized not in candidates:
+                candidates.append(normalized)
+        return candidates
+
+    def resolve_cam_url(self, local_ip):
+        """Resolve a reachable same-LAN MJPEG stream URL for Polar Cloud hello `camUrl`."""
+        if not _is_routable_lan_ip(local_ip):
+            return None
+
+        override = self.config.get(
+            'polar_cloud', 'camera_stream_url', fallback=''
+        ).strip()
+        if override:
+            return normalize_stream_url(override, local_ip)
+
+        self.ensure_mjpg_stream()
+
+        candidates = self._moonraker_stream_candidates(local_ip)
+        for fallback in (
+            f"http://{local_ip}/webcam/?action=stream",
+            f"http://{local_ip}:{MJPG_PORT}/?action=stream",
+        ):
+            if fallback not in candidates:
+                candidates.append(fallback)
+
+        for url in candidates:
+            if self._probe_mjpeg_stream(url):
+                logger.info(f"Resolved LAN camera stream URL: {url}")
+                return url
+
+        logger.debug("No reachable LAN MJPEG stream URL found for hello camUrl")
+        return None
+
     def resize_image_ffmpeg(self, image_data, max_size):
         """Resize image using ffmpeg when PIL is not available"""
         import subprocess
@@ -2645,6 +2815,8 @@ class PolarCloudService:
             webcam_enabled = self.config.get('polar_cloud', 'webcam_enabled', fallback='true').lower() == 'true'
             webcam_settings = self.get_webcam_settings()
             mfg_code = self.config.get('polar_cloud', 'manufacturer', fallback='kl')
+            local_ip = self.get_ip_address()
+            cam_url = self.resolve_cam_url(local_ip) if webcam_enabled else None
 
             # Sign the challenge with RSA
             signature = self.sign_challenge(self.challenge)
@@ -2653,7 +2825,7 @@ class PolarCloudService:
                 "serialNumber": self.serial_number,
                 "protocol": "2",
                 "MAC": self.get_mac_address(),
-                "localIP": self.get_ip_address(),
+                "localIP": local_ip,
                 "signature": base64.b64encode(signature).decode('utf-8'),
                 "mfgSn": f"{mfg_code.upper()}-" + self.get_mac_address().replace(":", ""),
                 "printerMake": self.config.get('polar_cloud', 'printer_type', fallback='Cartesian'),
@@ -2662,10 +2834,15 @@ class PolarCloudService:
                 "rotateImg": 1 if webcam_settings.get('rotation', 0) != 0 else 0,
                 "transformImg": 1 if (webcam_settings.get('flip_horizontal', False) or webcam_settings.get('flip_vertical', False)) else 0
             }
+            if cam_url:
+                hello_data["camUrl"] = cam_url
 
             self.sio.emit("hello", hello_data)
             self.hello_sent = True
-            logger.info("Hello message sent to Polar Cloud")
+            if cam_url:
+                logger.info(f"Hello message sent to Polar Cloud (camUrl={cam_url})")
+            else:
+                logger.info("Hello message sent to Polar Cloud")
         except Exception as e:
             logger.error(f"Error sending hello: {e}")
 
