@@ -2,6 +2,18 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.8.0] - 2026-12-06
+
+### Added
+- **Same-LAN MJPEG `camUrl` in Polar Cloud `hello`.** The agent now discovers a
+  reachable local MJPEG webcam stream from Moonraker (or Mainsail/Fluidd webcam
+  settings and standard fallback endpoints), rewrites relative/loopback URLs to
+  the printer's LAN IP, and includes it as `camUrl` in the `hello` handshake
+  when reachable.
+- **`camera_stream_url` config option.** Added an optional override in
+  `polar_cloud.conf` to specify the LAN MJPEG stream URL manually instead of
+  auto-detecting it.
+
 ## [1.7.0] - 2026-11-13
 
 ### Fixed
